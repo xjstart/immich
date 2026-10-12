@@ -159,10 +159,6 @@ jobs:
           wrapper.write_text(''.join(f'{key}={value}\n' for key, value in properties.items()))
           PY
 
-      - name: Verify Gradle JVM
-        working-directory: mobile/android
-        run: ./gradlew --version
-
       - name: Create Android keystore when secrets are configured
         working-directory: mobile
         env:
