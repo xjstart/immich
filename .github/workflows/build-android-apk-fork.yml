@@ -50,10 +50,12 @@ jobs:
           fi
 
       - name: Setup Java
+        id: java
         uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
           distribution: zulu
-          java-version: '17'
+          # maplibre_gl compiles Java 21 sources; Gradle 8.14 supports this JDK.
+          java-version: '21'
 
       - name: Cache Rust and pub dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -78,6 +80,13 @@ jobs:
           cache_key_prefix: android-apk-mise-v2
           github_token: ${{ github.token }}
 
+      - name: Configure Flutter to use the selected JDK
+        working-directory: mobile
+        run: |
+          flutter config --jdk-dir="$JAVA_HOME"
+          "$JAVA_HOME/bin/java" -version
+          "$JAVA_HOME/bin/javac" -version
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
@@ -92,9 +101,9 @@ jobs:
             ~/.gradle/wrapper
             ~/.gradle/fork-distributions
             mobile/android/.gradle
-          key: android-apk-gradle-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/mise.toml', 'mobile/pubspec.lock', 'mobile/android/**/*.gradle', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/gradle/libs.versions.toml') }}
+          key: android-apk-gradle-v2-${{ runner.os }}-${{ runner.arch }}-jdk${{ steps.java.outputs.version }}-${{ hashFiles('mobile/mise.toml', 'mobile/pubspec.lock', 'mobile/android/**/*.gradle', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/gradle/libs.versions.toml') }}
           restore-keys: |
-            android-apk-gradle-v2-${{ runner.os }}-${{ runner.arch }}-
+            android-apk-gradle-v2-${{ runner.os }}-${{ runner.arch }}-jdk${{ steps.java.outputs.version }}-
 
       - name: Install native binding dependencies
         run: |
@@ -149,6 +158,10 @@ jobs:
           properties['validateDistributionUrl'] = 'false'
           wrapper.write_text(''.join(f'{key}={value}\n' for key, value in properties.items()))
           PY
+
+      - name: Verify Gradle JVM
+        working-directory: mobile/android
+        run: ./gradlew --version
 
       - name: Create Android keystore when secrets are configured
         working-directory: mobile
