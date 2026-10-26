@@ -16,7 +16,8 @@ import { get } from 'svelte/store';
 import { authManager } from '$lib/managers/auth-manager.svelte';
 import { eventManager } from '$lib/managers/event-manager.svelte';
 import { uploadManager } from '$lib/managers/upload-manager.svelte';
-import { addAssetsToAlbums } from '$lib/services/album.service';
+import { addAssetsToAlbumsMutation } from '$lib/queries/album.query';
+import { executeMutation } from '$lib/queries/client';
 import { uploadAssetsStore } from '$lib/stores/upload';
 import { UploadState } from '$lib/types';
 import { uploadRequest } from '$lib/utils';
@@ -373,7 +374,10 @@ async function fileUploader({
 
     if (albumId && !authManager.isSharedLink) {
       uploadAssetsStore.updateItem(deviceAssetId, { message: $t('asset_adding_to_album') });
-      await addAssetsToAlbums([albumId], [responseData.id], { notify: false });
+      await executeMutation(() => addAssetsToAlbumsMutation({ notify: false }), {
+        albumIds: [albumId],
+        assetIds: [responseData.id],
+      });
       uploadAssetsStore.updateItem(deviceAssetId, { message: $t('asset_added_to_album') });
     }
 
