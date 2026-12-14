@@ -1,8 +1,9 @@
-import { QueryParameter } from '$lib/constants';
-import { queryClient } from '$lib/queries/client';
-import { getAssetsByOriginalPathQuery, getFolderTreeQuery } from '$lib/queries/view.query';
-import { authenticate } from '$lib/utils/auth';
-import { getFormatter } from '$lib/utils/i18n';
+import { QueryParameter } from '#lib/constants.ts';
+import { queryClient } from '#lib/queries/client.ts';
+import { QueryKeys } from '#lib/queries/query-keys.ts';
+import { getAssetsByOriginalPathQuery, getFolderTreeQuery } from '#lib/queries/view.query.ts';
+import { authenticate } from '#lib/utils/auth.ts';
+import { getFormatter } from '#lib/utils/i18n.ts';
 import type { PageLoad } from './$types';
 
 export const load = (async ({ url }) => {
@@ -14,7 +15,7 @@ export const load = (async ({ url }) => {
   if (path) {
     tree = tree.traverse(path);
   } else if (path === null) {
-    queryClient.removeQueries({ queryKey: ['view', 'folder', 'assets'] });
+    queryClient.removeQueries({ queryKey: QueryKeys.folderAssets({}) });
   }
 
   const pathAssets = tree.hasAssets ? await queryClient.query(getAssetsByOriginalPathQuery(tree.path)) : null;

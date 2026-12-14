@@ -1,202 +1,242 @@
-use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
-use std::ptr::NonNull;
-use std::slice;
+use std::sync::{Arc, OnceLock};
 
-use crate::color::CicpProfile;
-use crate::resize::{self, Lanczos};
+use napi_derive::napi;
+use rs_vips::VipsImage as Image;
+use rs_vips::enums::{Angle, Direction, Interpretation};
 
-/// Decoded pixels and the colour space they are in.
-pub struct Image {
-    pub cicp: CicpProfile,
-    pub samples: Samples,
+use crate::colour::{self, Colour, Linear, Profile};
+use crate::gain;
+use crate::io::{Encode, Hdr, Source};
+use crate::raw;
+use crate::vips::{self, Result};
+
+#[napi(object)]
+#[derive(Clone, Copy, Debug)]
+pub struct Decode {
+    pub profile: Profile,
+    pub strict: bool,
+    pub orientation: Option<i32>,
+    pub size: Option<u32>,
 }
 
-pub enum Samples {
-    U8(Pixels<u8>),
-    /// For HDR transfers, which need more than 8 bits.
-    U16(Pixels<u16>),
+#[napi(string_enum = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fit {
+    Inside,
+    Outside,
 }
 
-/// Premultiplied RGBA pixels in a malloc'd buffer.
-pub struct Pixels<T> {
-    /// Initialized bytes from calloc or realloc that only self references.
-    buf: NonNull<[u8]>,
-    width: usize,
-    height: usize,
-    sample: PhantomData<T>,
+#[napi(object)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crop {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
-pub(crate) trait Sample: Lanczos + Ord {
-    const MAX: Self;
-
-    /// Rounds like dividing the product by MAX would.
-    fn scale(self, alpha: Self) -> Self;
+#[napi(string_enum = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    MirrorHorizontal,
+    MirrorVertical,
 }
 
-impl Sample for u8 {
-    const MAX: Self = u8::MAX;
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct Transform {
+    pub crop: Option<Crop>,
+    pub steps: Vec<Step>,
+    pub size: Option<u32>,
+    pub fit: Fit,
+}
 
-    fn scale(self, alpha: Self) -> Self {
-        let x = u16::from(self) * u16::from(alpha) + 128;
-        ((x + (x >> 8)) >> 8) as u8
+impl Fit {
+    pub(crate) fn scale(self, image: &Image, size: Option<u32>) -> Option<f64> {
+        let (width, height) = (f64::from(image.get_width()), f64::from(image.get_height()));
+        let side = match self {
+            Self::Inside => width.max(height),
+            Self::Outside => width.min(height),
+        };
+        size.map(|size| f64::from(size) / side)
+            .filter(|&scale| scale < 1.0)
     }
 }
 
-impl Sample for u16 {
-    const MAX: Self = u16::MAX;
+impl Transform {
+    fn arrange(&self, image: &Image) -> Result<Image> {
+        let mut image = image.clone();
+        if let Some(crop) = self.crop {
+            image = image.extract_area(
+                crop.left as i32,
+                crop.top as i32,
+                crop.width as i32,
+                crop.height as i32,
+            )?;
+        }
+        for step in &self.steps {
+            image = match step {
+                Step::Rotate90 => image.rot(Angle::D90)?,
+                Step::Rotate180 => image.rot(Angle::D180)?,
+                Step::Rotate270 => image.rot(Angle::D270)?,
+                Step::MirrorHorizontal => image.flip(Direction::Horizontal)?,
+                Step::MirrorVertical => image.flip(Direction::Vertical)?,
+            };
+        }
+        Ok(image)
+    }
 
-    fn scale(self, alpha: Self) -> Self {
-        let x = u32::from(self) * u32::from(alpha) + 32768;
-        ((x + (x >> 16)) >> 16) as u16
+    fn apply(&self, linear: &Linear) -> Result<Linear> {
+        let linear = linear.map(|image| self.arrange(image))?;
+        match self.fit.scale(linear.image(), self.size) {
+            Some(scale) => linear.resize(scale),
+            None => Ok(linear),
+        }
     }
 }
 
-impl<T> Pixels<T> {
-    /// Allocates pixels of u8 or u16 samples, the only kinds this module makes, with `pixel_bytes`
-    /// each if a decoder first writes them wider.
-    pub(crate) fn zeroed(width: usize, height: usize, pixel_bytes: usize) -> Option<Self>
-    where
-        T: Sample,
-    {
-        let len = width
-            .checked_mul(height)?
-            .checked_mul(pixel_bytes.max(size_of::<[T; 4]>()))?;
-        // SAFETY: calloc has no preconditions.
-        let ptr = NonNull::new(unsafe { libc::calloc(len, 1) }.cast())?;
-        Some(Self {
-            buf: NonNull::slice_from_raw_parts(ptr, len),
-            width,
-            height,
-            sample: PhantomData,
+#[derive(Clone)]
+pub struct Bitmap {
+    /// Encoding clips what resizing takes below black or above white, so it waits for the output.
+    linear: Linear,
+    /// The HDR a source's gain map restores. Each output gets a map of its own, as a resized map no
+    /// longer restores its resized image.
+    restored: Option<Linear>,
+    colour: Colour,
+    profile: Profile,
+    /// Shared with the clones each output is saved from.
+    headroom: Arc<OnceLock<Result<f64>>>,
+}
+
+impl Bitmap {
+    pub fn decode(source: Source, options: &Decode) -> Result<Self> {
+        vips::init()?;
+        let load = |mut linear: Linear| -> Result<Linear> {
+            if let Some(scale) = Fit::Outside.scale(linear.image(), options.size) {
+                linear = linear.resize(scale)?;
+            }
+            let linear = linear.map(|image| {
+                let mut image = image.clone();
+                if let Some(orientation) = options.orientation {
+                    image = image.copy()?;
+                    image.set_int("orientation", orientation)?;
+                }
+                Ok(image.autorot()?)
+            })?;
+            // Reading a pixel decodes the file, so the decoder's memory is released before the
+            // copy is allocated.
+            linear.image().getpoint(0, 0)?;
+            linear.map(|image| Ok(image.copy_memory()?))
+        };
+        let image = match source {
+            Source::File(path) => {
+                let loader = vips::loader(path);
+                if let Some((linear, adjust)) = raw::develop(path, loader, options.size)? {
+                    return Ok(Self {
+                        linear: load(adjust.apply(&linear)?)?,
+                        restored: None,
+                        colour: Colour::Pq,
+                        profile: options.profile,
+                        headroom: Arc::default(),
+                    });
+                }
+                vips::load(path, loader, options.strict)?
+            }
+            Source::Buffer(_) => source.open(options.strict)?,
+        };
+        let colour = Colour::of(&image, options.profile)?;
+        let gained = image.get_typeof("gainmap-data")? != 0;
+        let linear = Linear::new(&image)?;
+        let restored = match colour {
+            Colour::Sdr(_) if gained => Some(load(gain::restore(&image, &linear)?)?),
+            _ => None,
+        };
+        Ok(Self {
+            linear: load(linear)?,
+            restored,
+            colour,
+            profile: options.profile,
+            headroom: Arc::default(),
         })
     }
 
-    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: self owns these initialized bytes.
-        unsafe { self.buf.as_mut() }
+    pub fn width(&self) -> u32 {
+        self.linear.image().get_width() as u32
     }
 
-    pub(crate) fn pixels_mut(&mut self) -> &mut [[T; 4]] {
-        // SAFETY: as for pixels, and self is borrowed mutably.
-        unsafe { slice::from_raw_parts_mut(self.buf.as_ptr().cast(), self.width * self.height) }
+    pub fn height(&self) -> u32 {
+        self.linear.image().get_height() as u32
     }
 
-    /// Frees everything after the pixels.
-    fn shrink(mut self) -> Option<Self> {
-        let len = self.width * self.height * 4 * size_of::<T>();
-        // SAFETY: the buffer is live and the pixels fill its first len bytes.
-        let shrunk = unsafe { libc::realloc(self.buf.as_ptr().cast(), len) };
-        // A failed realloc leaves the original buffer, which self still frees.
-        self.buf = NonNull::slice_from_raw_parts(NonNull::new(shrunk.cast())?, len);
-        Some(self)
+    pub fn has_alpha(&self) -> bool {
+        self.linear.image().hasalpha()
     }
 
-    /// Premultiplies if `alpha`, then resizes to `size`, or else frees everything after the pixels.
-    pub(crate) fn premultiply_resize(
-        mut self,
-        alpha: bool,
-        size: Option<(usize, usize)>,
-    ) -> Option<Self>
-    where
-        T: Sample,
-    {
-        if alpha {
-            self.premultiply();
-        }
-        let Some(size) = size else {
-            return self.shrink();
+    fn output(&self, transform: &Transform, hdr: Option<Hdr>) -> Result<Image> {
+        let pq = |linear: &Linear| Colour::Pq.encode(&transform.apply(linear)?);
+        let image = match (self.colour, &self.restored, hdr) {
+            (Colour::Pq, _, Some(Hdr::Native)) => {
+                return self.with_intensity_target(pq(&self.linear)?);
+            }
+            (Colour::Pq, _, Some(Hdr::GainMap)) => {
+                // Both the tone map and the gain map read it.
+                let hdr = transform
+                    .apply(&self.linear)?
+                    .map(|image| Ok(image.copy_memory()?))?;
+                let sdr =
+                    colour::tone_map(&Colour::Pq.encode(&hdr)?, self.profile, self.peak_nits()?)?;
+                gain::with_map(&sdr, &hdr, self.profile, self.headroom()?)?
+            }
+            (Colour::Pq, _, None) => {
+                colour::tone_map(&pq(&self.linear)?, self.profile, self.peak_nits()?)?
+            }
+            (Colour::Sdr(_), Some(restored), Some(Hdr::Native)) => {
+                return self.with_intensity_target(pq(restored)?);
+            }
+            (Colour::Sdr(_), Some(restored), Some(Hdr::GainMap)) => {
+                // Both the gain map and the base image read it.
+                let sdr = self.colour.encode(&transform.apply(&self.linear)?)?;
+                gain::with_map(
+                    &sdr.copy_memory()?,
+                    &transform.apply(restored)?,
+                    self.profile,
+                    self.headroom()?,
+                )?
+            }
+            (Colour::Sdr(_), _, _) => self.colour.encode(&transform.apply(&self.linear)?)?,
         };
-        let mut out = self.resize(size)?;
-        if alpha {
-            // Lanczos3 overshoots, while premultiplied colour must stay within alpha.
-            out.clamp();
+        Ok(image.colourspace(Interpretation::Srgb)?)
+    }
+
+    fn with_intensity_target(&self, mut pq: Image) -> Result<Image> {
+        // jxlsave writes stonits as the intensity target.
+        pq.set_double("stonits", f64::from(self.peak_nits()?))?;
+        Ok(pq)
+    }
+
+    fn peak_nits(&self) -> Result<f32> {
+        // jxl-rs reads a PQ target of 255 or less as SDR's default.
+        Ok((self.headroom()? * colour::REFERENCE_WHITE_NITS).max(256.0) as f32)
+    }
+
+    fn headroom(&self) -> Result<f64> {
+        let hdr = self.restored.as_ref().unwrap_or(&self.linear);
+        self.headroom.get_or_init(|| gain::headroom(hdr)).clone()
+    }
+
+    pub fn save(&self, transform: &Transform, encode: Encode, path: &str) -> Result<()> {
+        encode.save(&self.output(transform, encode.hdr())?, path)
+    }
+
+    pub fn rgba(&self, transform: &Transform) -> Result<(Vec<u8>, u32, u32)> {
+        let mut image = self.output(transform, None)?;
+        if !image.hasalpha() {
+            image = image.bandjoin_const(&[255.0])?;
         }
-        Some(out)
-    }
-
-    fn premultiply(&mut self)
-    where
-        T: Sample,
-    {
-        // Alpha scaling itself at full opacity lets this vectorize as every lane does the same work.
-        for px in self.pixels_mut() {
-            let [r, g, b, a] = *px;
-            *px = [r.scale(a), g.scale(a), b.scale(a), a.scale(T::MAX)];
-        }
-    }
-
-    /// Clamps colour to alpha.
-    fn clamp(&mut self)
-    where
-        T: Sample,
-    {
-        for px in self.pixels_mut() {
-            let a = px[3];
-            *px = px.map(|c| c.min(a));
-        }
-    }
-
-    /// The pixels resampled to `size` with Lanczos3, in a new buffer.
-    fn resize(&self, (tw, th): (usize, usize)) -> Option<Self>
-    where
-        T: Sample,
-    {
-        let mut out = Self::zeroed(tw, th, size_of::<[T; 4]>())?;
-        resize::lanczos(self, &mut out)?;
-        Some(out)
-    }
-
-    pub fn width(&self) -> usize {
-        self.width
-    }
-
-    pub fn height(&self) -> usize {
-        self.height
-    }
-
-    pub fn pixels(&self) -> &[[T; 4]] {
-        // SAFETY: zeroed made room for at least these initialized pixels, and their u8 or u16 samples are
-        // valid for any bytes and aligned by malloc.
-        unsafe { slice::from_raw_parts(self.buf.as_ptr().cast(), self.width * self.height) }
-    }
-
-    /// Hands the buffer to a C caller, who frees it with free().
-    pub fn into_raw(self) -> *mut u8 {
-        ManuallyDrop::new(self).buf.as_ptr().cast()
-    }
-}
-
-impl<T> Drop for Pixels<T> {
-    fn drop(&mut self) {
-        // SAFETY: self owns the buffer, which came from calloc or realloc.
-        unsafe { libc::free(self.buf.as_ptr().cast()) };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keeps_colour_within_alpha() {
-        fn check<T: Sample>(half: T) {
-            let (zero, max) = (T::default(), T::MAX);
-            let mut px = Pixels::<T>::zeroed(16, 16, size_of::<[T; 4]>()).unwrap();
-            // Opaque black against translucent white rings both ways across the edge.
-            for (i, p) in px.pixels_mut().iter_mut().enumerate() {
-                *p = if i % 16 < 8 {
-                    [zero, zero, zero, max]
-                } else {
-                    [max, max, max, half]
-                };
-            }
-            let px = px.premultiply_resize(true, Some((5, 5))).unwrap();
-            for p in px.pixels() {
-                assert!(p[..3].iter().all(|&c| c <= p[3]), "{p:?}");
-            }
-        }
-        check(128u8);
-        check(32768u16);
+        let (width, height) = (image.get_width() as u32, image.get_height() as u32);
+        Ok((vips::read(&image)?, width, height))
     }
 }

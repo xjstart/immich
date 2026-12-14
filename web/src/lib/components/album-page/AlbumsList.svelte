@@ -1,19 +1,24 @@
 <script lang="ts">
-  import AlbumCardGroup from '$lib/components/album-page/AlbumCardGroup.svelte';
-  import AlbumsTable from '$lib/components/album-page/AlbumsTable.svelte';
-  import { authManager } from '$lib/managers/auth-manager.svelte';
-  import { handleDeleteAlbum, isAlbumOwner } from '$lib/services/album.service';
+  import AlbumCardGroup from '#lib/components/album-page/AlbumCardGroup.svelte';
+  import AlbumsTable from '#lib/components/album-page/AlbumsTable.svelte';
+  import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+  import { handleDeleteAlbum, isAlbumOwner } from '#lib/services/album.service.ts';
   import {
     AlbumFilter,
     AlbumGroupBy,
     AlbumSortBy,
     AlbumViewMode,
-    locale,
     SortOrder,
+    locale,
     type AlbumViewSettings,
-  } from '$lib/stores/preferences.store';
-  import { getSelectedAlbumGroupOption, sortAlbums, stringToSortOrder, type AlbumGroup } from '$lib/utils/album-utils';
-  import { normalizeSearchString } from '$lib/utils/string-utils';
+  } from '#lib/stores/preferences.store.ts';
+  import {
+    getSelectedAlbumGroupOption,
+    sortAlbums,
+    stringToSortOrder,
+    type AlbumGroup,
+  } from '#lib/utils/album-utils.ts';
+  import { normalizeSearchString } from '#lib/utils/string-utils.ts';
   import { type AlbumResponseDto } from '@immich/sdk';
   import { groupBy } from 'lodash-es';
   import { onMount, type Snippet } from 'svelte';
@@ -37,7 +42,7 @@
     userSettings,
     allowEdit = false,
     showOwner = false,
-    // eslint-disable-next-line no-useless-assignment
+
     albumGroupIds = $bindable([]),
     empty,
   }: Props = $props();
@@ -102,12 +107,12 @@
 
         const ownerA = albumsA[0].albumUsers[0].user;
         const ownerB = albumsB[0].albumUsers[0].user;
-        return ownerA.name.localeCompare(ownerB.name, $locale) * sortSign;
+        return (ownerA.name ?? '').localeCompare(ownerB.name ?? '', $locale) * sortSign;
       });
 
       return sortedByOwnerNames.map(([ownerId, albums]) => ({
         id: ownerId,
-        name: ownerId === currentUserId ? $t('my_albums') : albums[0].albumUsers[0].user.name,
+        name: ownerId === currentUserId ? $t('my_albums') : (albums[0].albumUsers[0].user.name ?? ''),
         albums,
       }));
     },

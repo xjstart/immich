@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { cleanClass } from '$lib';
-  import noThumbnailUrl from '$lib/assets/no-thumbnail.png';
+  import { cleanClass } from '#lib';
 
   interface Props {
     alt?: string;
@@ -17,5 +16,6 @@
   data-testid="album-image"
   draggable="false"
   loading={preload ? 'eager' : 'lazy'}
-  src={noThumbnailUrl}
+  sizes="min(271px,186px)"
+  src="#lib/assets/no-thumbnail.png"
 />
