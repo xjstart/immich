@@ -1,8 +1,8 @@
 import { authManager } from '#lib/managers/auth-manager.svelte.ts';
 import { uploadManager } from '#lib/managers/upload-manager.svelte.ts';
-import { addAssetsToAlbumsMutation } from '#lib/queries/album.query.ts';
+import { addAssetsToAlbumsMutation, createAlbumMutation, getAllAlbumsQuery } from '#lib/queries/album.query.ts';
 import { checkBulkUploadMutation } from '#lib/queries/asset.query.ts';
-import { executeMutation } from '#lib/queries/client.ts';
+import { executeMutation, queryClient } from '#lib/queries/client.ts';
 import { uploadAssetsStore } from '#lib/stores/upload.ts';
 import { UploadState } from '#lib/types.ts';
 import { uploadRequest } from '#lib/utils.ts';
@@ -13,7 +13,6 @@ import {
   AssetUploadAction,
   AssetVisibility,
   getBaseUrl,
-  type AlbumResponseDto,
   type AssetMediaResponseDto,
 } from '@immich/sdk';
 import { toastManager } from '@immich/ui';
@@ -234,17 +233,19 @@ const getAlbumIdsByFolder = async (files: File[]) => {
     return new Map<File, string>();
   }
 
-  const albums = await Promise.all([getAllAlbums({ isOwned: true }), getAllAlbums({ isShared: true })]);
-  const existingAlbums = new Map<string, AlbumResponseDto>(albums.flat().map((album) => [album.albumName, album]));
+  const albums = await queryClient.query(getAllAlbumsQuery());
+  const existingAlbums = new Map(albums.map((album) => [album.albumName, album]));
 
   for (const albumName of albumNames) {
     if (existingAlbums.has(albumName)) {
       continue;
     }
 
-    const album = await createAlbum({ createAlbumDto: { albumName } });
+    const album = await executeMutation(createAlbumMutation, [{ createAlbumDto: { albumName } }]);
+    if (!album) {
+      throw new Error(get(t)('errors.failed_to_create_album'));
+    }
     existingAlbums.set(album.albumName, album);
-    eventManager.emit('AlbumCreate', album);
   }
 
   const albumIdsByFile = new Map<File, string>();

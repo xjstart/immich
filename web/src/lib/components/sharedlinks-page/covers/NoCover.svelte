@@ -10,7 +10,7 @@
   let { alt = '', preload = false, class: className }: Props = $props();
 </script>
 
-<img
+<enhanced:img
   {alt}
   class={cleanClass('size-full rounded-xl object-cover aspect-square', className)}
   data-testid="album-image"

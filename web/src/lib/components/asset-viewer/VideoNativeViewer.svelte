@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { zoomImageAction } from '#lib/actions/zoom-image.ts';
+  import AssetViewerEvents from '#lib/components/AssetViewerEvents.svelte';
   import VideoRemoteViewer from '#lib/components/asset-viewer/VideoRemoteViewer.svelte';
   import FaceEditor from '#lib/components/asset-viewer/face-editor/FaceEditor.svelte';
   import { assetViewerFadeDuration } from '#lib/constants.ts';
@@ -21,7 +23,6 @@
     mdiFullscreenExit,
     mdiPause,
     mdiPlay,
-    mdiRewind,
     mdiVolumeHigh,
     mdiVolumeLow,
     mdiVolumeMedium,
@@ -103,7 +104,6 @@
   const MAX_REBUILDS = 1;
   const SESSION_ID_REGEX = /\/video\/stream\/([0-9a-f-]{36})\//;
   const SEEK_STEP_SECONDS = 10;
-  const SEEK_BACK_LABEL = `Seek back ${SEEK_STEP_SECONDS} seconds`;
   const SEEK_FORWARD_LABEL = `Seek forward ${SEEK_STEP_SECONDS} seconds`;
   const createDisabledZoomState = () => ({
     currentRotation: 0,
@@ -458,8 +458,9 @@
     class="flex h-full place-content-center place-items-center select-none"
     bind:clientWidth={containerWidth}
     bind:clientHeight={containerHeight}
+    role="presentation"
     ondblclick={onZoom}
-    use:zoomImageAction={{ zoomTarget: videoPlayer }}
+    {@attach zoomImageAction({ zoomTarget: videoPlayer })}
   >
     {#if castManager.isCasting}
       <div class="h-full place-content-center place-items-center">

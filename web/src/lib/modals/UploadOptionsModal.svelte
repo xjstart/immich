@@ -1,11 +1,10 @@
 <script lang="ts">
-  import { eventManager } from '$lib/managers/event-manager.svelte';
-  import { uploadManager } from '$lib/managers/upload-manager.svelte';
-  import { fileUploadHandler, openDirectoryPicker, openFilePicker } from '$lib/utils/file-uploader';
-  import { createAlbum, getAllAlbums, type AlbumResponseDto } from '@immich/sdk';
+  import { uploadManager } from '#lib/managers/upload-manager.svelte.ts';
+  import { createAlbumMutation, getAllAlbumsQuery } from '#lib/queries/album.query.ts';
+  import { createQuery, executeMutation } from '#lib/queries/client.ts';
+  import { fileUploadHandler, openDirectoryPicker, openFilePicker } from '#lib/utils/file-uploader.ts';
   import { Checkbox, Field, FormModal, Input, Label, Select, Stack, Text, type SelectOption } from '@immich/ui';
   import { mdiTrayArrowUp } from '@mdi/js';
-  import { onMount } from 'svelte';
   import { t } from 'svelte-i18n';
 
   type Props = {
@@ -20,7 +19,8 @@
   let uploadSource = $state<UploadSource>('files');
   let includeSubfolders = $state(false);
   let albumMode = $state<AlbumMode>('none');
-  let albums: AlbumResponseDto[] = $state([]);
+  const albumsQuery = createQuery(getAllAlbumsQuery);
+  const albums = $derived((albumsQuery.data ?? []).toSorted((a, b) => a.albumName.localeCompare(b.albumName)));
   let selectedAlbumId = $state('');
   let newAlbumName = $state('');
 
@@ -32,14 +32,6 @@
   const disabled = $derived(
     (albumMode === 'selected' && !selectedAlbumId) || (albumMode === 'new' && newAlbumName.trim().length === 0),
   );
-
-  onMount(async () => {
-    const [ownedAlbums, sharedAlbums] = await Promise.all([
-      getAllAlbums({ isOwned: true }),
-      getAllAlbums({ isShared: true }),
-    ]);
-    albums = [...ownedAlbums, ...sharedAlbums].sort((a, b) => a.albumName.localeCompare(b.albumName));
-  });
 
   const sourceOptions: Array<{ value: UploadSource; label: string; description: string }> = [
     {
@@ -87,8 +79,12 @@
 
     let albumId = albumMode === 'selected' ? selectedAlbumId : undefined;
     if (albumMode === 'new') {
-      const album = await createAlbum({ createAlbumDto: { albumName: newAlbumName.trim() } });
-      eventManager.emit('AlbumCreate', album);
+      const album = await executeMutation(createAlbumMutation, [
+        { createAlbumDto: { albumName: newAlbumName.trim() } },
+      ]);
+      if (!album) {
+        return;
+      }
       albumId = album.id;
     }
 

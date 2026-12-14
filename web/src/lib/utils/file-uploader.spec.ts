@@ -14,19 +14,6 @@ import { fileUploadHandler, openFilePicker } from './file-uploader';
 
 vi.mock('#lib/utils.ts', { spy: true });
 
-vi.mock('@immich/sdk', async () => {
-  const sdk = await vi.importActual<typeof import('@immich/sdk')>('@immich/sdk');
-  return {
-    ...sdk,
-    createAlbum: vi.fn(),
-    getAllAlbums: vi.fn(),
-  };
-});
-
-vi.mock('$lib/services/album.service', () => ({
-  addAssetsToAlbums: vi.fn(),
-}));
-
 describe('fileUploader error handling', () => {
   const newFile = () => new File(['content'], `${crypto.randomUUID()}.jpg`, { type: 'image/jpeg' });
   const mockUserObject = factory.user();
@@ -146,36 +133,44 @@ describe('fileUploader error handling', () => {
     };
 
     beforeEach(() => {
-      vi.spyOn(utils, 'uploadRequest').mockResolvedValue({ status: 200, data: mockUploadResponse });
-      vi.mocked(getAllAlbums).mockResolvedValue([]);
+      setPage({ route: { id: '/(user)/photos/[[assetId=id]]' }, params: {} });
+      authManager.setUser(mockUserObject);
+      authManager.setPreferences(factory.preferences());
+      vi.mocked(uploadRequest).mockResolvedValue({ status: 200, data: mockUploadResponse });
     });
 
-    it('reuses an existing album matching the root folder name', async () => {
-      vi.mocked(getAllAlbums).mockResolvedValueOnce([{ id: 'existing-album', albumName: 'Vacation' }] as Awaited<
-        ReturnType<typeof getAllAlbums>
-      >);
+    test('reuses an existing album matching the root folder name', async ({ api, data }) => {
+      const album = factory.album({ albumName: 'Vacation' });
+      data.addAlbums(album);
+      api.on({ addAssetsToAlbum: () => ({ json: [{ id: 'mock-id', success: true }] }) });
 
       await fileUploadHandler({
         files: [createFolderFile('Vacation/day-one/photo.jpg')],
         albumNameFromFolder: true,
       });
 
-      expect(createAlbum).not.toHaveBeenCalled();
-      expect(get(uploadAssetsStore)[0].albumId).toBe('existing-album');
-      expect(addAssetsToAlbums).toHaveBeenCalledWith(['existing-album'], ['mock-id'], { notify: false });
+      expect(api.createAlbum).not.toHaveBeenCalled();
+      expect(get(uploadAssetsStore)[0].albumId).toBe(album.id);
+      expect(get(uploadAssetsStore)[0].state).toBe(UploadState.DONE);
+      expect(api.addAssetsToAlbum).toHaveBeenCalledWith({ params: { id: album.id }, body: { ids: ['mock-id'] } });
     });
 
-    it('creates an album for a new root folder name', async () => {
-      vi.mocked(createAlbum).mockResolvedValue({ id: 'new-album', albumName: 'Vacation' } as never);
+    test('creates an album for a new root folder name', async ({ api }) => {
+      const album = factory.album({ albumName: 'Vacation' });
+      api.on({
+        createAlbum: () => ({ status: 201, json: album }),
+        addAssetsToAlbum: () => ({ json: [{ id: 'mock-id', success: true }] }),
+      });
 
       await fileUploadHandler({
         files: [createFolderFile('Vacation/photo.jpg')],
         albumNameFromFolder: true,
       });
 
-      expect(createAlbum).toHaveBeenCalledWith({ createAlbumDto: { albumName: 'Vacation' } });
-      expect(get(uploadAssetsStore)[0].albumId).toBe('new-album');
-      expect(addAssetsToAlbums).toHaveBeenCalledWith(['new-album'], ['mock-id'], { notify: false });
+      expect(api.createAlbum).toHaveBeenCalledWith({ body: { albumName: 'Vacation' } });
+      expect(get(uploadAssetsStore)[0].albumId).toBe(album.id);
+      expect(get(uploadAssetsStore)[0].state).toBe(UploadState.DONE);
+      expect(api.addAssetsToAlbum).toHaveBeenCalledWith({ params: { id: album.id }, body: { ids: ['mock-id'] } });
     });
   });
 });
