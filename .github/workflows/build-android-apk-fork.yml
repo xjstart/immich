@@ -1,6 +1,8 @@
 name: Build Android APK Fork
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -12,17 +14,23 @@ on:
         required: false
         default: false
         type: boolean
+      publish_release:
+        description: 'Publish the signed APKs as a prerelease when building main'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
   group: build-android-apk-fork-${{ github.ref }}
-  cancel-in-progress: true
+  queue: max
 
 jobs:
   android-apk:
     name: Build Android APK
+    if: ${{ !github.event.deleted && (github.event_name == 'workflow_dispatch' || github.repository == 'xjstart/immich') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:
@@ -33,6 +41,7 @@ jobs:
       MISE_ENABLE_TOOLS: node,pnpm,npm:@openapitools/openapi-generator-cli,aqua:flutter/flutter,rust,conda:nasm
       MISE_TASK_RUN_AUTO_INSTALL: 'false'
       PUB_ENVIRONMENT: github-actions
+      PR_NUMBER: ${{ github.event_name == 'push' && '9999' || inputs.pr_number }}
 
     steps:
       - name: Checkout
@@ -41,8 +50,6 @@ jobs:
           persist-credentials: false
 
       - name: Validate package id suffix
-        env:
-          PR_NUMBER: ${{ inputs.pr_number }}
         run: |
           if [[ -n "$PR_NUMBER" && ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
             echo '::error::pr_number must be empty or contain only digits.'
@@ -166,15 +173,23 @@ jobs:
           ALIAS: ${{ secrets.ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          REQUIRE_RELEASE_SIGNING: ${{ github.repository == 'xjstart/immich' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish_release) }}
         run: |
-          if [ -n "$KEY_JKS" ]; then
+          if [[ -n "$KEY_JKS" ]]; then
             if [[ -z "$ALIAS" || -z "$ANDROID_KEY_PASSWORD" || -z "$ANDROID_STORE_PASSWORD" ]]; then
               echo '::error::KEY_JKS requires ALIAS, ANDROID_KEY_PASSWORD and ANDROID_STORE_PASSWORD.'
               exit 1
             fi
             umask 077
             printf "%s" "$KEY_JKS" | base64 -d > android/key.jks
+            if [[ ! -s android/key.jks ]]; then
+              echo '::error::KEY_JKS did not decode to a nonempty keystore.'
+              exit 1
+            fi
             echo "Using custom Android keystore from repository secrets."
+          elif [[ "$REQUIRE_RELEASE_SIGNING" == 'true' ]]; then
+            echo '::error::Publishing an APK requires KEY_JKS and the Android signing credentials.'
+            exit 1
           else
             echo "No KEY_JKS secret configured; Gradle will use the debug signing config for this APK."
           fi
@@ -185,24 +200,32 @@ jobs:
           ALIAS: ${{ secrets.ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          PR_NUMBER: ${{ inputs.pr_number }}
         run: flutter build apk --release
 
       - name: Build ABI-specific APKs
-        if: ${{ inputs.split_per_abi }}
+        id: split_apks
+        if: ${{ github.event_name == 'push' || inputs.split_per_abi }}
         working-directory: mobile
         env:
           ALIAS: ${{ secrets.ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          PR_NUMBER: ${{ inputs.pr_number }}
         run: flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64,android-x64
 
       - name: Generate APK checksums and build summary
         working-directory: mobile/build/app/outputs/flutter-apk
         env:
-          PR_NUMBER: ${{ inputs.pr_number }}
+          SPLIT_APKS_BUILT: ${{ steps.split_apks.outcome == 'success' }}
         run: |
+          test -s app-release.apk
+          if [[ "$SPLIT_APKS_BUILT" == 'true' ]]; then
+            for abi in armeabi-v7a arm64-v8a x86_64; do
+              if [[ ! -s "app-${abi}-release.apk" ]]; then
+                echo "::error::Missing APK for ${abi}."
+                exit 1
+              fi
+            done
+          fi
           sha256sum ./*.apk > SHA256SUMS
           {
             echo '### Android APK build'
@@ -221,4 +244,48 @@ jobs:
             mobile/build/app/outputs/flutter-apk/SHA256SUMS
           compression-level: 0
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
+
+  release:
+    name: Publish Android APK prerelease
+    needs: android-apk
+    if: ${{ github.repository == 'xjstart/immich' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish_release) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: immich-android-apk-${{ github.run_number }}
+          path: apk
+
+      - name: Verify and publish APKs
+        shell: bash
+        working-directory: apk
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SHA256SUMS
+          test -s app-release.apk
+
+          tag="fork-android-${GITHUB_RUN_NUMBER}"
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == 'false' ]]; then
+              echo "Release $tag is already published."
+              exit 0
+            fi
+          else
+            gh release create "$tag" \
+              --target "$GITHUB_SHA" \
+              --title "Fork Android APK #${GITHUB_RUN_NUMBER}" \
+              --notes "Built from ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}. [Workflow run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})." \
+              --draft --prerelease --latest=false
+          fi
+
+          gh release upload "$tag" --clobber ./*.apk SHA256SUMS
+          gh release edit "$tag" --draft=false
